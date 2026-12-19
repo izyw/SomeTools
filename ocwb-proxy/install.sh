@@ -9,10 +9,9 @@
 #   5. 写入 systemd 单元 /etc/systemd/system/ocwb-proxy.service 并 enable --now
 #   6. 健康检查 http://<监听地址>:<端口>/__ocwb/health
 #
-# 用法（本地整目录）：sudo ./install.sh [--port N] [--listen ADDR] [--token TOKEN] [--upstream-proxy URL]
-# 用法（远程一键，仓库公开后）：
-#   curl -fsSL https://raw.githubusercontent.com/izyw/SomeTools/main/ocwb-proxy/install.sh | sudo bash
-#   curl -fsSL ... | sudo bash -s -- --listen 0.0.0.0 --token <TOKEN>
+# 用法（默认）：sudo ./install.sh
+#   默认监听 0.0.0.0、自动生成路径令牌，装完直接打印可复制到客户端的公网接口地址。
+# 用法（仅本机 + SSH 隧道）：sudo ./install.sh --listen 127.0.0.1
 #   脚本同目录没有 ocwb-proxy.py 时，会自动从
 #   https://raw.githubusercontent.com/izyw/SomeTools/main/ocwb-proxy 下载（可用环境变量
 #   OCWB_SOURCE_BASE 覆盖源目录 URL），并校验下载内容。
@@ -28,7 +27,7 @@ UNIT_FILE="/etc/systemd/system/${SVC_NAME}.service"
 STATE_DIR="/var/lib/ocwb-proxy"
 
 PORT="8765"
-LISTEN="127.0.0.1"
+LISTEN="0.0.0.0"
 TOKEN=""
 UPSTREAM_PROXY=""
 CONFIG_GIVEN=0
@@ -37,21 +36,25 @@ usage() {
     cat <<'EOF'
 用法: sudo ./install.sh [选项]
 
+默认行为: 监听 0.0.0.0、自动生成路径令牌，装完直接给出可复制的客户端接口地址。
+
 选项:
   --port N              监听端口（默认 8765）
-  --listen ADDR         监听地址（默认 127.0.0.1，仅本机 + SSH 隧道接入）
-  --token TOKEN         路径令牌（字符限 A-Z a-z 0-9 . _ -）。
-                        设置后客户端接口地址为 http://<VPS_IP>:<端口>/t/<TOKEN>/openai/v1
+  --listen ADDR         监听地址（默认 0.0.0.0 公网直连；填 127.0.0.1 表示仅本机 + SSH 隧道）
+  --token TOKEN         路径令牌（字符限 A-Z a-z 0-9 . _ -）；公网模式不传会自动生成
   --upstream-proxy URL  上游走 HTTP 代理，如 http://127.0.0.1:10808
   -h, --help            显示本帮助
 
 说明:
-  --listen 不是回环地址（如 0.0.0.0）时必须同时给 --token，脚本会拒绝安装。
-  /etc/ocwb-proxy.env 已存在且本次未传任何配置参数时，保留原配置不动。
+  非回环监听必须带路径令牌（不传则自动生成），客户端接口地址为
+  http://<VPS_IP>:<端口>/t/<TOKEN>/openai/v1
+  本次未传任何配置参数且 /etc/ocwb-proxy.env 已存在时：
+    - 原配置是公网模式 → 原样保留
+    - 原配置是旧版默认的回环模式 → 自动升级为公网 + 令牌
 
-远程一键安装（仓库公开后）:
+远程一键安装:
   curl -fsSL https://raw.githubusercontent.com/izyw/SomeTools/main/ocwb-proxy/install.sh | sudo bash
-  curl -fsSL ... | sudo bash -s -- --listen 0.0.0.0 --token <TOKEN>
+  带参数: curl -fsSL ... | sudo bash -s -- --port 8766 --token <TOKEN>
   脚本同目录没有 ocwb-proxy.py 时自动从
   https://raw.githubusercontent.com/izyw/SomeTools/main/ocwb-proxy 下载；
   可用环境变量 OCWB_SOURCE_BASE 指向别的源目录（如镜像/fork）。
@@ -118,17 +121,33 @@ if ! command -v systemctl >/dev/null 2>&1; then
     exit 1
 fi
 
-# 已存在配置且本次未传任何配置参数：沿用文件里的生效值（健康检查、端口占用判断与结尾提示都按它）
+# 已存在配置且本次未传任何配置参数：读取旧值；旧版默认的回环配置自动升级为公网 + 令牌
 KEEP_ENV=0
 if [ -f "$ENV_FILE" ] && [ "$CONFIG_GIVEN" -eq 0 ]; then
-    KEEP_ENV=1
-    echo "保留已有配置: $ENV_FILE"
     _val="$(grep -E '^OCWB_LISTEN_HOST=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
     [ -n "${_val:-}" ] && LISTEN="$_val"
     _val="$(grep -E '^OCWB_LISTEN_PORT=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
     [ -n "${_val:-}" ] && PORT="$_val"
     _val="$(grep -E '^OCWB_PATH_TOKEN=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
     TOKEN="${_val:-}"
+    _val="$(grep -E '^OCWB_UPSTREAM_PROXY=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- || true)"
+    [ -n "${_val:-}" ] && UPSTREAM_PROXY="$_val"
+    case "$LISTEN" in
+        127.0.0.1|localhost|::1)
+            if grep -q '^#OCWB_KEEP_LOOPBACK=1' "$ENV_FILE"; then
+                KEEP_ENV=1
+                echo "保留已有配置: $ENV_FILE（仅本机 + SSH 隧道模式）"
+            else
+                echo "检测到旧配置仅监听本机（${LISTEN}），自动升级为公网直连 + 令牌模式"
+                LISTEN="0.0.0.0"
+                TOKEN=""
+            fi
+            ;;
+        *)
+            KEEP_ENV=1
+            echo "保留已有配置: $ENV_FILE（${LISTEN}:${PORT}）"
+            ;;
+    esac
 fi
 
 case "$PORT" in
@@ -144,13 +163,12 @@ case "$LISTEN" in
     *) IS_LOOPBACK=0 ;;
 esac
 
+if [ "$IS_LOOPBACK" -eq 0 ] && [ -z "$TOKEN" ]; then
+    TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
+    echo "已自动生成路径令牌: $TOKEN"
+fi
 if [ -n "$TOKEN" ] && ! printf '%s' "$TOKEN" | grep -Eq '^[A-Za-z0-9._-]+$'; then
     echo "错误: 路径令牌只允许字母、数字、点、下划线、连字符" >&2
-    exit 2
-fi
-if [ "$IS_LOOPBACK" -eq 0 ] && [ -z "$TOKEN" ]; then
-    echo "错误: --listen $LISTEN 会把代理暴露到公网，必须同时用 --token 设置访问令牌。" >&2
-    echo "      只在本机/SSH 隧道使用请保持默认 --listen 127.0.0.1。" >&2
     exit 2
 fi
 if [ -n "$UPSTREAM_PROXY" ] && ! printf '%s' "$UPSTREAM_PROXY" | grep -Eq '^https?://[^ ]+$'; then
@@ -256,6 +274,10 @@ if [ "$KEEP_ENV" -eq 0 ]; then
         echo "#OCWB_FIRST_BYTE_MS="
         echo "# 状态目录（统计 usage-*.json、api_key）"
         echo "#OCWB_STATE_DIR=/var/lib/ocwb-proxy"
+        if [ "$IS_LOOPBACK" -eq 1 ]; then
+            echo "# 标记：显式选择的仅本机模式，后续无参数重装保持不变"
+            echo "#OCWB_KEEP_LOOPBACK=1"
+        fi
     } > "$ENV_FILE"
     chown root:"$SVC_USER" "$ENV_FILE"
     chmod 0640 "$ENV_FILE"
@@ -346,8 +368,9 @@ echo "  状态: systemctl status ${SVC_NAME}"
 echo "  日志: journalctl -u ${SVC_NAME} -f"
 echo "  卸载: sudo ${OPT_DIR}/uninstall.sh [--purge]"
 echo
+
 if [ "$IS_LOOPBACK" -eq 1 ]; then
-    echo "本地接入（推荐，VPS 不暴露公网端口）——在本地电脑执行:"
+    echo "当前为「仅本机 + SSH 隧道」模式（VPS 不暴露公网端口）。在本地电脑执行:"
     echo "  ssh -N -L ${PORT}:127.0.0.1:${PORT} root@<VPS_IP>"
     if [ -n "$TOKEN" ]; then
         echo "然后客户端接口地址填（已启用路径令牌）:"
@@ -357,11 +380,76 @@ if [ "$IS_LOOPBACK" -eq 1 ]; then
         echo "  http://127.0.0.1:${PORT}/openai/v1"
     fi
     echo
-    echo "如需不走 SSH 隧道直接公网连接，重装时加参数:"
-    echo "  sudo ./install.sh --listen 0.0.0.0 --token <自定义令牌>"
-else
-    echo "本地接入（公网直连）——客户端接口地址填:"
-    echo "  http://<VPS_IP>:${PORT}/t/${TOKEN}/openai/v1"
-    echo
-    echo "提示: 这是 http 明文；建议云防火墙只放行本地电脑 IP 的 ${PORT} 端口。"
+    echo "如需改为公网直连，重装时去掉 --listen 127.0.0.1 即可:"
+    echo "  curl -fsSL ${SOURCE_BASE%/}/install.sh | sudo bash"
+    exit 0
 fi
+
+# --- 公网模式：尝试放行本机防火墙（云安全组需在控制台另行放行） ---
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    if ufw allow "${PORT}/tcp" >/dev/null 2>&1; then
+        echo "防火墙: ufw 已放行 ${PORT}/tcp"
+    fi
+elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    if firewall-cmd --permanent --add-port="${PORT}/tcp" >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1; then
+        echo "防火墙: firewalld 已放行 ${PORT}/tcp"
+    fi
+fi
+
+# --- 探测公网 IP ---
+PUBLIC_IP=""
+for _u in "https://api.ipify.org" "https://ifconfig.me/ip" "https://ipv4.icanhazip.com"; do
+    if command -v curl >/dev/null 2>&1; then
+        _ip="$(curl -fsS --max-time 4 "$_u" 2>/dev/null | tr -d '[:space:]' || true)"
+    else
+        _ip="$(python3 - "$_u" 2>/dev/null <<'PY' || true
+import sys, urllib.request
+try:
+    print(urllib.request.urlopen(sys.argv[1], timeout=4).read().decode().strip())
+except Exception:
+    pass
+PY
+)"
+    fi
+    case "$_ip" in
+        *.*.*.*)
+            if printf '%s' "$_ip" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+                PUBLIC_IP="$_ip"; break
+            fi ;;
+    esac
+done
+if [ -z "$PUBLIC_IP" ] && command -v hostname >/dev/null 2>&1; then
+    PUBLIC_IP="$(hostname -I 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $i; exit}}' || true)"
+fi
+[ -n "$PUBLIC_IP" ] || PUBLIC_IP="<VPS_IP>"
+
+CLIENT_URL="http://${PUBLIC_IP}:${PORT}/t/${TOKEN}/openai/v1"
+echo
+echo "================================================================"
+echo " 客户端接入（直接复制，不用 SSH 隧道）"
+echo "   接口地址: ${CLIENT_URL}"
+echo "   API Key : 填你原本的 oc_sk_... 密钥，无需改动"
+echo "================================================================"
+
+# --- 公网可达性自检（部分云厂商不支持从本机访问自身公网 IP，失败只提示不报错） ---
+PUB_OK=0
+if python3 - "$PUBLIC_IP" "$PORT" <<'PY'
+import sys, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    with opener.open(f"http://{sys.argv[1]}:{sys.argv[2]}/__ocwb/health", timeout=4) as r:
+        sys.exit(0 if r.status == 200 else 1)
+except Exception:
+    sys.exit(1)
+PY
+then
+    PUB_OK=1
+fi
+echo
+if [ "$PUB_OK" -eq 1 ]; then
+    echo "公网自检: ${PUBLIC_IP}:${PORT} 可访问，现在就能在客户端点「测试连接」。"
+else
+    echo "公网自检: 从本机访问 ${PUBLIC_IP}:${PORT} 未通。若客户端仍连不上，请到云控制台安全组/防火墙放行 TCP ${PORT} 端口。"
+    echo "  验证命令（在本地电脑执行）: curl -sS http://${PUBLIC_IP}:${PORT}/__ocwb/health"
+fi
+echo "提示: 公网模式为 http 明文传输，建议在云安全组把来源 IP 限制为你自己的出口 IP。"
