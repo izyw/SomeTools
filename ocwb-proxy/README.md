@@ -4,7 +4,7 @@
 `https://opencode.ai/inference/go`，请求路径与 Windows 版一致：
 
 ```
-客户端（WorkBuddy 等） → 本代理（默认 127.0.0.1:8765） → https://opencode.ai/inference/go + 原始路径
+客户端（WorkBuddy 等） → 本代理（默认 0.0.0.0:8765） → https://opencode.ai/inference/go + 原始路径
 ```
 
 零第三方依赖，只用系统自带的 Python 3.12 标准库。
@@ -22,16 +22,30 @@
 
 ### 方式 A：远程一键（推荐，不用把文件传到 VPS）
 
-在本地电脑 SSH 登录 VPS 后，直接一条命令（脚本同目录没有 `ocwb-proxy.py` 时，会自动从仓库下载并校验；同时装好卸载脚本）：
+在本地电脑 SSH 登录 VPS 后，直接一条命令（默认监听 `0.0.0.0`、自动生成路径令牌，装完直接打印可复制的客户端接口地址；脚本同目录没有 `ocwb-proxy.py` 时会自动从仓库下载并校验，同时装好卸载脚本）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/izyw/SomeTools/main/ocwb-proxy/install.sh | sudo bash
 ```
 
-要带参数，用 `-s --` 传：
+输出末尾会给出类似：
+
+```
+接口地址: http://<VPS_IP>:8765/t/<自动生成的令牌>/openai/v1
+```
+
+把这一行原样填进客户端「接口地址」，API Key 填你原本的 `oc_sk_...` 即可。脚本还会尝试放行本机 ufw/firewalld 并做一次公网可达性自检；云安全组（阿里云/腾讯云等控制台里的防火墙）需自行放行 TCP 8765。
+
+要自定义参数，用 `-s --` 传：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/izyw/SomeTools/main/ocwb-proxy/install.sh | sudo bash -s -- --listen 0.0.0.0 --token <自定义令牌>
+curl -fsSL https://raw.githubusercontent.com/izyw/SomeTools/main/ocwb-proxy/install.sh | sudo bash -s -- --port 8766 --token <自定义令牌>
+```
+
+想改成只监听本机（走 SSH 隧道，不暴露公网端口）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/izyw/SomeTools/main/ocwb-proxy/install.sh | sudo bash -s -- --listen 127.0.0.1
 ```
 
 仓库改密/换分支/用镜像时，用环境变量 `OCWB_SOURCE_BASE` 指定 `install.sh` 所在目录的 URL：
@@ -62,44 +76,46 @@ systemctl restart ocwb-proxy      # 改完 /etc/ocwb-proxy.env 后重启
 
 ## 本地电脑接入
 
-### 方式 A：SSH 隧道（默认，推荐）
+### 方式 A：公网直连（安装默认）
 
-VPS 只监听 `127.0.0.1:8765`，不开任何公网端口，流量全程 SSH 加密。
-在本地电脑执行（Windows PowerShell / CMD 自带 ssh）：
+装完脚本会直接打印客户端接口地址，形如：
+
+```
+http://<VPS_IP>:8765/t/<自动生成的令牌>/openai/v1
+```
+
+原样填进客户端，API Key 填原本的 `oc_sk_...`。注意：
+
+- 令牌只允许字母、数字、`.`、`_`、`-`；路径不带令牌或令牌不对一律 404。
+- 初次安装若 8765 从外网连不上，先检查云控制台安全组是否放行 TCP 8765（本机 ufw/firewalld 脚本会自动放行）。
+- 这是 http 明文（API key 和令牌都会明文过网）；建议用云防火墙把 8765 端口限定为本地电脑的出口 IP。
+- 令牌保存在 `/etc/ocwb-proxy.env` 的 `OCWB_PATH_TOKEN`；换令牌改这里后 `systemctl restart ocwb-proxy`。
+- 旧版默认（只监听 `127.0.0.1`）的机器直接重跑同一条安装命令即可，脚本会检测到并自动升级为公网 + 令牌模式，同时打印新地址。
+
+### 方式 B：SSH 隧道（VPS 不暴露公网端口）
+
+安装时显式指定 `--listen 127.0.0.1`：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/izyw/SomeTools/main/ocwb-proxy/install.sh | sudo bash -s -- --listen 127.0.0.1
+```
+
+然后在本地电脑执行（Windows PowerShell / CMD 自带 ssh）：
 
 ```bash
 ssh -N -L 8765:127.0.0.1:8765 root@<VPS_IP>
 ```
 
-然后客户端接口地址保持和桌面版一样：
+客户端接口地址填：
 
 ```
 http://127.0.0.1:8765/openai/v1
 ```
 
-说明：
-- 本地 8765 被桌面版 ocwb 占用时，把隧道本地端口换掉即可：
+- 本地 8765 被桌面版 ocwb 占用时，把隧道本地端口换掉：
   `ssh -N -L 18765:127.0.0.1:8765 root@<VPS_IP>`，客户端地址改成 `http://127.0.0.1:18765/openai/v1`。
 - 这条 ssh 命令要保持运行；断线重连即可。
-
-### 方式 B：公网直连（必须带令牌）
-
-嫌隧道麻烦时，重装并指定监听地址和令牌：
-
-```bash
-sudo ./install.sh --listen 0.0.0.0 --token <自定义令牌>
-```
-
-客户端接口地址改成：
-
-```
-http://<VPS_IP>:8765/t/<自定义令牌>/openai/v1
-```
-
-注意：
-- 令牌只允许字母、数字、`.`、`_`、`-`；路径不带令牌或令牌不对一律 404。
-- 这是 http 明文（API key 和令牌都会明文过网）；至少用云防火墙把 8765 端口限定为本地电脑的出口 IP。
-- 没设 `--token` 时脚本拒绝监听非回环地址，不会裸奔。
+- 该模式在 env 里写入 `#OCWB_KEEP_LOOPBACK=1`，以后不带参数重装会保持仅本机，不会被升级成公网。
 
 ## 验证
 
@@ -144,7 +160,7 @@ python3 selftest.py
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `OCWB_LISTEN_HOST` | `127.0.0.1` | 监听地址 |
+| `OCWB_LISTEN_HOST` | `0.0.0.0`（`install.sh` 写入；手动直接跑 `ocwb-proxy.py` 时程序默认 `127.0.0.1`） | 监听地址 |
 | `OCWB_LISTEN_PORT` | `8765` | 监听端口（1024–65535） |
 | `OCWB_UPSTREAM_SCHEME` | `https` | 上游协议（自测时可设为 `http`） |
 | `OCWB_UPSTREAM_HOST` | `opencode.ai` | 上游主机 |
